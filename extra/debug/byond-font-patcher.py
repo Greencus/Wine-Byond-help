@@ -14,17 +14,17 @@ Important constraints learned the hard way (keep them):
     TrueType math font as the math source.
   * Preserve hinting tables (gasp, cvt, fpgm, prep) and never touch existing
     glyphs, so normal text keeps its appearance and ASCII advance widths.
-  * Prefix font files are often SYMLINKS into a Proton/Wine runtime. Replacing
-    them with os.replace() replaces the symlink, not the shared runtime file, and
-    originals are copied to backup-originals/ as regular files. Their symlink
-    targets are recorded so --revert can restore them.
+  * Never modify an existing Wine prefix. Target fonts are installed in a
+    disposable prefix, and only patched copies are written to the output folder.
+
+This debug tool installs the target fonts into a temporary Wine prefix, patches
+copies, verifies them, and writes the results to generated-fonts/ next to this
+script. The temporary prefix and downloaded source fonts are removed afterward.
 
 Usage:
-  byond-font-patch.py --prefix ~/Games/byond
-  byond-font-patch.py --prefix ~/Games/byond --verify
-  byond-font-patch.py --prefix ~/Games/byond --revert
-  byond-font-patch.py --prefix ~/Games/byond --chars "𓊈😀ᛣ𝓰"
-  byond-font-patch.py --prefix ~/Games/byond --no-emoji
+  byond-font-patch.py
+  byond-font-patch.py --chars "𓊈😀ᛣ𝓰"
+  byond-font-patch.py --output-dir /tmp/patched-fonts --no-emoji
 """
 from __future__ import annotations
 
@@ -33,13 +33,40 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import import_module
 import os
+from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from typing import Any
+from urllib.error import URLError
+from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 BASE_FONTS = ["arial", "times", "tahoma", "micross"]
+WINETRICKS_FONTS = ["corefonts", "tahoma", "micross"]
+SOURCE_DOWNLOADS = {
+    "egypt": (
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/"
+        "notosansegyptianhieroglyphs/NotoSansEgyptianHieroglyphs-Regular.ttf",
+        "NotoSansEgyptianHieroglyphs-Regular.ttf",
+    ),
+    "runic": (
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/"
+        "notosansrunic/NotoSansRunic-Regular.ttf",
+        "NotoSansRunic-Regular.ttf",
+    ),
+    "emoji": (
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/"
+        "notoemoji/NotoEmoji%5Bwght%5D.ttf",
+        "NotoEmoji-Regular.ttf",
+    ),
+    "math": (
+        "https://fontlibrary.org/api/catalogue/symbola/download",
+        "symbola.zip",
+    ),
+}
 
 # Codepoint ranges copied from each source font (only cps actually present).
 RANGES = {
@@ -92,7 +119,7 @@ class FontToolsAPI:
 
 @dataclass
 class PatchOptions(argparse.Namespace):
-    prefix: str = ""
+    output_dir: str = ""
     fonts_csv: str = ",".join(BASE_FONTS)
     fonts: list[str] = field(default_factory=lambda: BASE_FONTS.copy())
     egypt: str | None = None
@@ -104,8 +131,6 @@ class PatchOptions(argparse.Namespace):
     no_emoji: bool = False
     no_math: bool = False
     chars: str = ""
-    verify: bool = False
-    revert: bool = False
 
 
 _fonttools_api: FontToolsAPI | None = None
@@ -322,16 +347,8 @@ def save_with_retries(font: Any, out_path: str) -> None:
     font.save(out_path)
 
 
-def font_dir(prefix: str) -> str:
-    return os.path.join(prefix, "drive_c", "windows", "Fonts")
-
-
-def backup_dir(prefix: str) -> str:
-    return os.path.join(font_dir(prefix), "backup-originals")
-
-
-def symlink_backup_path(backup: str) -> str:
-    return backup + ".symlink"
+def font_dir(prefix: str) -> Path:
+    return Path(prefix) / "drive_c" / "windows" / "Fonts"
 
 
 def discover(overrides: Mapping[str, str | bool | None]) -> dict[str, str]:
@@ -350,82 +367,173 @@ def discover(overrides: Mapping[str, str | bool | None]) -> dict[str, str]:
     return found
 
 
-def cmd_patch(args: PatchOptions) -> None:
-    require_fonttools()
-    fdir = font_dir(args.prefix)
-    if not os.path.isdir(fdir):
-        sys.exit(f"not a wine prefix (no {fdir})")
-    bdir = backup_dir(args.prefix)
-    os.makedirs(bdir, exist_ok=True)
+def download_source(label: str, directory: Path) -> str:
+    url, filename = SOURCE_DOWNLOADS[label]
+    archive_path = directory / filename
+    try:
+        with urlopen(url, timeout=60) as response, archive_path.open("wb") as stream:
+            shutil.copyfileobj(response, stream)
+    except (OSError, URLError) as exc:
+        raise RuntimeError(f"could not download {label} source font: {exc}") from exc
 
-    sources = discover({
+    if label != "math":
+        return str(archive_path)
+
+    font_path = directory / "Symbola_hint.ttf"
+    try:
+        with ZipFile(archive_path) as archive:
+            member = next(
+                name for name in archive.namelist()
+                if Path(name).name == "Symbola_hint.ttf"
+            )
+            with archive.open(member) as source, font_path.open("wb") as target:
+                shutil.copyfileobj(source, target)
+    except (BadZipFile, OSError, StopIteration) as exc:
+        raise RuntimeError(f"could not extract Symbola_hint.ttf: {exc}") from exc
+    return str(font_path)
+
+
+def patch_sources(args: PatchOptions, directory: Path) -> dict[str, str]:
+    overrides: dict[str, str | bool | None] = {
         "egypt": False if args.no_egypt else args.egypt,
         "runic": False if args.no_runic else args.runic,
         "emoji": False if args.no_emoji else args.emoji,
         "math": False if args.no_math else args.math,
-    })
+    }
+    sources = discover(overrides)
+    directory.mkdir(parents=True, exist_ok=True)
+    # Keep downloaded inputs inside the disposable work directory.
+    for label in SOURCE_DOWNLOADS:
+        if overrides[label] is not False and label not in sources:
+            sources[label] = download_source(label, directory)
     if not sources and not args.chars:
-        sys.exit("no source fonts found; pass --egypt/--runic/--emoji/--math paths")
+        sys.exit("no source fonts available; pass source paths or enable a source download")
+    return sources
 
-    print("source fonts:")
-    for label, path in sources.items():
-        print(f"  {label:6} {path}")
 
-    handle_extra = bool(args.chars)
-    targets = args.fonts
-    new_fonts: dict[str, tuple[str, dict[int, str], set[int]]] = {}
-    failures: list[tuple[str, str, int | None, str]] = []
-    for name in targets:
-        path = os.path.join(fdir, f"{name}.ttf")
-        if not os.path.isfile(path):
-            print(f"  skip {name}: not present")
-            continue
-        backup = os.path.join(bdir, f"{name}.ttf")
-        pristine = backup if os.path.isfile(backup) else path
-        if not os.path.isfile(backup):
-            shutil.copy2(pristine, backup)  # regular file, follows symlink
-            if os.path.islink(path):
-                with open(symlink_backup_path(backup), "wb") as stream:
-                    stream.write(os.fsencode(os.readlink(path)))
-            print(f"  backed up {name} -> backup-originals/{name}.ttf")
+def wine_tools(prefix: Path) -> tuple[dict[str, str], str, str]:
+    winetricks = shutil.which("winetricks")
+    wineserver = shutil.which("wineserver")
+    if not winetricks or not wineserver:
+        sys.exit("winetricks and wineserver must be available on PATH")
 
-        srcs: dict[str, str | None] = dict(sources)
-        if handle_extra:
-            srcs["extra"] = None  # resolve extra chars across all sources below
-        merged, added, per_source, expected, font_failures = merged_font_with_extra(
-            pristine, srcs, args.chars if handle_extra else "")
-        failures.extend((name, *failure) for failure in font_failures)
+    # Scope Wine's prefix and architecture to these child processes only.
+    env = os.environ.copy()
+    env["WINEPREFIX"] = str(prefix)
+    env["WINEARCH"] = "win64"
+    return env, winetricks, wineserver
 
-        out = tempfile.NamedTemporaryFile(
-            dir=fdir, prefix=f".{name}.", suffix=".tmp", delete=False)
-        out.close()
+
+def stop_temp_wineserver(wineserver: str, env: Mapping[str, str]) -> None:
+    # wineserver -k can return 1 without output if the server already exited.
+    stopped = subprocess.run(
+        [wineserver, "-k"],
+        env=env,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        waited = subprocess.run(
+            [wineserver, "-w"],
+            env=env,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        print(f"warning: wineserver did not stop within 30 seconds: {exc}", file=sys.stderr)
+        return
+
+    details = stopped.stderr.strip() or stopped.stdout.strip()
+    if waited.returncode:
+        wait_details = waited.stderr.strip() or waited.stdout.strip()
+        print(
+            f"warning: waiting for wineserver failed with exit status "
+            f"{waited.returncode}: {wait_details or 'no diagnostic output'}",
+            file=sys.stderr,
+        )
+    elif stopped.returncode and details:
+        print(
+            f"warning: stopping wineserver returned exit status "
+            f"{stopped.returncode}: {details}",
+            file=sys.stderr,
+        )
+
+
+def cmd_patch(args: PatchOptions) -> None:
+    require_fonttools()
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="byond-font-patch-") as workdir:
+    # The temporary prefix and any downloaded source fonts are removed on exit.
+        work = Path(workdir)
+        prefix = work / "prefix"
+        env, winetricks, wineserver = wine_tools(prefix)
         try:
-            save_with_retries(merged, out.name)
-        except Exception:
-            merged.close()
-            try:
-                os.unlink(out.name)      # never leave a partial temp in Fonts/
-            except OSError:
-                pass
-            raise
-        merged.close()
-        os.replace(out.name, path)  # replaces symlink itself, not its target
-        os.chmod(path, 0o644)
-        new_fonts[name] = (path, added, expected)
-        total = ", ".join(f"{k}={v}" for k, v in per_source.items() if v)
-        print(f"  patched {name}: +{len(added)} glyphs ({total})")
+            subprocess.run(
+                [winetricks, "-q", *WINETRICKS_FONTS],
+                env=env,
+                check=True,
+            )
+            sources = patch_sources(args, work / "sources")
 
-    if not new_fonts:
-        sys.exit("nothing patched")
+            print("source fonts:")
+            for label, path in sources.items():
+                print(f"  {label:6} {path}")
 
-    verified = not args.verify or verify(args.prefix, new_fonts)
-    for name, label, cp, message in failures:
-        codepoint = f" U+{cp:04X}" if cp is not None else ""
-        print(f"error: {name}: {label}{codepoint}: {message}", file=sys.stderr)
-    if failures:
-        sys.exit(f"font patch failed ({len(failures)} glyph/source error(s))")
-    if not verified:
-        sys.exit("font patch verification failed")
+            handle_extra = bool(args.chars)
+            patched: dict[str, tuple[str, str, dict[int, str], set[int]]] = {}
+            failures: list[tuple[str, str, int | None, str]] = []
+            fdir = font_dir(str(prefix))
+            for name in args.fonts:
+                base_path = fdir / f"{name}.ttf"
+                if not base_path.is_file():
+                    sys.exit(f"Winetricks did not install required target font: {base_path.name}")
+
+                srcs: dict[str, str | None] = dict(sources)
+                if handle_extra:
+                    srcs["extra"] = None
+                merged, added, per_source, expected, font_failures = merged_font_with_extra(
+                    str(base_path), srcs, args.chars if handle_extra else "")
+                failures.extend((name, *failure) for failure in font_failures)
+
+                output_path = output_dir / f"{name}.ttf"
+                # Write a separate output copy; never replace the prefix's source font.
+                out = tempfile.NamedTemporaryFile(
+                    dir=output_dir, prefix=f".{name}.", suffix=".tmp", delete=False)
+                out.close()
+                try:
+                    save_with_retries(merged, out.name)
+                    os.replace(out.name, output_path)
+                    os.chmod(output_path, 0o644)
+                finally:
+                    merged.close()
+                    if os.path.exists(out.name):
+                        os.unlink(out.name)
+
+                patched[name] = (
+                    str(output_path), str(base_path), added, expected)
+                total = ", ".join(f"{key}={value}" for key, value in per_source.items() if value)
+                print(f"  patched {name}: +{len(added)} glyphs -> {output_path} ({total})")
+
+            if not patched:
+                sys.exit("nothing patched")
+
+            verified = verify(patched)
+            for name, label, cp, message in failures:
+                codepoint = f" U+{cp:04X}" if cp is not None else ""
+                print(f"error: {name}: {label}{codepoint}: {message}", file=sys.stderr)
+            if failures:
+                sys.exit(f"font patch failed ({len(failures)} glyph/source error(s))")
+            if not verified:
+                sys.exit("font patch verification failed")
+        finally:
+            stop_temp_wineserver(wineserver, env)
 
 
 def merged_font_with_extra(
@@ -516,82 +624,57 @@ def ascii_widths(font: Any) -> dict[int, int]:
 
 
 def verify(
-    prefix: str,
-    patched: Mapping[str, tuple[str, dict[int, str], set[int]]],
+    patched: Mapping[str, tuple[str, str, dict[int, str], set[int]]],
 ) -> bool:
+    # Confirm added mappings while preserving existing text metrics and hinting.
     fonttools = require_fonttools()
-    fdir = font_dir(prefix)
-    bdir = backup_dir(prefix)
     ok = True
 
     print("verify:")
-    for name, (_, added, expected) in patched.items():
-        path = os.path.join(fdir, f"{name}.ttf")
-        backup = os.path.join(bdir, f"{name}.ttf")
+    for name, (path, original, added, expected) in patched.items():
         is_link = os.path.islink(path)
         f: Any = fonttools.TTFont(path, lazy=False, fontNumber=0)
-        b: Any | None = fonttools.TTFont(backup, lazy=False, fontNumber=0) if os.path.isfile(backup) else None
-        cmap: dict[int, str] | None = f.getBestCmap()
-        if cmap is None:
-            raise ValueError(f"{path} has no Unicode character map")
-        missing = [f"U+{cp:04X}" for cp in sorted(expected) if cp not in cmap]
-        wrong_glyphs = [
-            f"U+{cp:04X}" for cp, glyph_name in added.items()
-            if cmap.get(cp) != glyph_name
-        ]
-        ascii_same = True
-        if b is not None:
+        b: Any = fonttools.TTFont(original, lazy=False, fontNumber=0)
+        try:
+            cmap: dict[int, str] | None = f.getBestCmap()
+            if cmap is None:
+                raise ValueError(f"{path} has no Unicode character map")
+            missing = [f"U+{cp:04X}" for cp in sorted(expected) if cp not in cmap]
+            wrong_glyphs = [
+                f"U+{cp:04X}" for cp, glyph_name in added.items()
+                if cmap.get(cp) != glyph_name
+            ]
             ascii_same = ascii_widths(f) == ascii_widths(b)
-        if b is not None:
             hint_ok = all(
                 (tag in b) == (tag in f)
                 and (tag not in b or b.getTableData(tag) == f.getTableData(tag))
                 for tag in HINT_TABLES
             )
-        else:
-            hint_ok = True
-        status = "ok" if not missing and not wrong_glyphs and ascii_same and hint_ok and not is_link else "FAIL"
-        if status == "FAIL":
-            ok = False
-        print(f"  {name:8} {status}  regular_file={not is_link} ascii_widths_same={ascii_same} "
-              f"hinting_tables_same={hint_ok} missing={missing or 'none'} "
-              f"wrong_glyphs={wrong_glyphs or 'none'} glyphs={f['maxp'].numGlyphs}")
-        f.close()
-        if b is not None:
+            status = (
+                "ok" if not missing and not wrong_glyphs and ascii_same
+                and hint_ok and not is_link else "FAIL"
+            )
+            if status == "FAIL":
+                ok = False
+            print(
+                f"  {name:8} {status}  regular_file={not is_link} "
+                f"ascii_widths_same={ascii_same} hinting_tables_same={hint_ok} "
+                f"missing={missing or 'none'} wrong_glyphs={wrong_glyphs or 'none'} "
+                f"glyphs={f['maxp'].numGlyphs}"
+            )
+        finally:
+            f.close()
             b.close()
     return ok
 
 
-def cmd_revert(args: PatchOptions) -> None:
-    fdir = font_dir(args.prefix)
-    bdir = backup_dir(args.prefix)
-    if not os.path.isdir(bdir):
-        sys.exit(f"no backups at {bdir}")
-    for name in BASE_FONTS:
-        src = os.path.join(bdir, f"{name}.ttf")
-        dst = os.path.join(fdir, f"{name}.ttf")
-        if os.path.isfile(src):
-            fd, tmp = tempfile.mkstemp(prefix=f".{name}.revert.", dir=fdir)
-            os.close(fd)
-            os.unlink(tmp)
-            try:
-                link_backup = symlink_backup_path(src)
-                if os.path.isfile(link_backup):
-                    with open(link_backup, "rb") as stream:
-                        os.symlink(os.fsdecode(stream.read()), tmp)
-                else:
-                    shutil.copy2(src, tmp)
-                os.replace(tmp, dst)
-            finally:
-                if os.path.lexists(tmp):
-                    os.unlink(tmp)
-            print(f"  restored {name}.ttf")
-    print("reverted; restart BYOND")
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prefix", required=True, help="wine prefix, e.g. ~/Games/byond")
+    ap.add_argument(
+        "--output-dir",
+        default=str(Path(__file__).resolve().parent / "generated-fonts"),
+        help="directory for generated fonts (default: generated-fonts/ next to script)",
+    )
     ap.add_argument("--fonts", dest="fonts_csv", default=",".join(BASE_FONTS),
                     help="comma separated base fonts (default: arial,times,tahoma,micross)")
     ap.add_argument("--egypt", help="Egyptian hieroglyph source font")
@@ -603,16 +686,16 @@ def main() -> None:
     ap.add_argument("--no-emoji", action="store_true")
     ap.add_argument("--no-math", action="store_true")
     ap.add_argument("--chars", default="", help="additional characters to merge, e.g. '𓊈😀'")
-    ap.add_argument("--verify", action="store_true", help="verify glyphs, ASCII widths, hinting")
-    ap.add_argument("--revert", action="store_true", help="restore backup-originals")
     args = ap.parse_args(namespace=PatchOptions())
-    args.prefix = os.path.expanduser(args.prefix)
+    args.output_dir = os.path.expanduser(args.output_dir)
     args.fonts = [font.strip() for font in args.fonts_csv.split(",") if font.strip()]
 
-    if args.revert:
-        cmd_revert(args)
-    else:
+    try:
         cmd_patch(args)
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"Winetricks failed with exit status {exc.returncode}")
 
 
 if __name__ == "__main__":
